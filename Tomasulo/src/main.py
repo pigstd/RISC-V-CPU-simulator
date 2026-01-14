@@ -15,6 +15,7 @@ from .decoder import decoder_logic
 from .ROB import *
 from .RS import *
 from .LSQ import *
+from .lsu import PartialStoreState, PartialStore_downstream
 from .commit import *
 from .arbitrator import *
 from .multiplier import MultiplierRegs, MultiplierState, MUL_RSEntry, MUL_RS_downstream, MUL_signal, MUL_LATENCY, MUL_RS_NUM
@@ -324,7 +325,8 @@ class IsserImpl(Downstream):
                     )
 
                 with Condition(is_mem):
-                    log("issuer -> LSQ: rob_idx={} rd={} rs1_dep={} rs2_dep={}", rob_idx, decoder_result.rd, qj, qk)
+                    log("issuer -> LSQ: rob_idx={} rd={} rs1_dep={} rs2_dep={} mem_width={} is_load_signed={}", 
+                        rob_idx, decoder_result.rd, qj, qk, decoder_result.mem_width, decoder_result.is_load_signed)
                     lsq.busy[0] <= Bits(1)(1)
                     lsq.is_load[0] <= decoder_result.mem_read
                     lsq.is_store[0] <= decoder_result.mem_write
@@ -338,6 +340,8 @@ class IsserImpl(Downstream):
                     lsq.vk[0] <= rs2_val
                     lsq.rs2_id[0] <= decoder_result.rs2
                     lsq.imm[0] <= decoder_result.imm.bitcast(UInt(32))
+                    lsq.mem_width[0] <= decoder_result.mem_width
+                    lsq.is_load_signed[0] <= decoder_result.is_load_signed
                 with Condition(~is_mem & ~is_mul):
                     # 非内存、非乘法指令 -> 发送到 ALU RS
                     RS_select = Bits(RS_NUM_WIDTH)(RS_MAX)
@@ -668,6 +672,7 @@ class FlushControl(Downstream):
               rs: list[RSEntry],
               mul_rs: list[MUL_RSEntry],  # 乘法保留站（2个）
               lsq: LSQEntry,
+              ps: PartialStoreState,  # sb/sh 状态机
               metadata: Value):
         do_flush = do_flush.optional(default=Bits(1)(0))
         metadata = metadata.optional(default=UInt(8)(0))
@@ -717,6 +722,9 @@ class FlushControl(Downstream):
             lsq.fired[0] <= Bits(1)(0)
             lsq.qj_valid[0] <= Bits(1)(0)
             lsq.qk_valid[0] <= Bits(1)(0)
+            
+            # 6. 清空 sb/sh 状态机
+            ps.busy[0] <= Bits(1)(0)
 
 
 current_path = os.path.dirname(os.path.abspath(__file__))
@@ -762,6 +770,8 @@ def build_CPU(depth_log=18):
         lsq = LSQEntry()
         lsq_downstream = LSQ_downstream()
         lsu = LSU()
+        partial_store_state = PartialStoreState()  # sb/sh 状态机
+        partial_store_downstream = PartialStore_downstream()  # sb/sh 第二周期处理
         mem_arbiter = MemoryArbiter()  # 统一内存仲裁器
         cdb_arbitrator = CDB_Arbitrator()
         committer = Commiter()
@@ -809,8 +819,18 @@ def build_CPU(depth_log=18):
             metadata=metadata,
         )
         
-        # 构建所有广播信号列表：4 个 ALU + 1 个 LSU + 2 个乘法器 = 7 条
-        all_broadcasts = list(alu_broadcasts) + [lsu_broadcast] + mul_broadcasts
+        # PartialStore downstream - 处理 sb/sh 第二周期
+        # 注意：必须在构建 all_broadcasts 之前调用，这样 ps_broadcast 可以包含在广播列表中
+        ps_valid, ps_rob_idx, ps_store_data = partial_store_downstream.build(
+            ps=partial_store_state,
+            unified_mem=unified_mem,
+            rob=rob,  # 直接写入 ROB
+            metadata=metadata,
+        )
+        ps_broadcast = (ps_rob_idx, ps_store_data, ps_valid)
+        
+        # 构建所有广播信号列表：4 个 ALU + 1 个 LSU + 2 个乘法器 + 1 个 partial store = 8 条
+        all_broadcasts = list(alu_broadcasts) + [lsu_broadcast] + mul_broadcasts + [ps_broadcast]
         
         # Issuer 使用统一内存
         issue_pc_addr, instr, re = issuer.build(unified_mem=unified_mem)
@@ -857,21 +877,23 @@ def build_CPU(depth_log=18):
             rs=rs,
             mul_rs=mul_rs,  # 添加乘法保留站
             lsq=lsq,
+            ps=partial_store_state,  # sb/sh 状态机
             metadata=metadata,
         )
         
-        # LSQ downstream - 监听所有广播线
+        # LSQ downstream - 监听所有广播线（包括 partial store 广播）
         lsq_re, read_addr = lsq_downstream.build(
             lsq=lsq,
             all_broadcasts=all_broadcasts,  # 所有广播信号
             lsu=lsu,
+            ps=partial_store_state,  # sb/sh 状态机
             rob=rob,
             regs=regs,
             issue_stall=do_stall,
             metadata=metadata,
         )
         
-        # RS downstreams - 监听所有 7 条广播线
+        # RS downstreams - 监听所有 8 条广播线
         for i in range(RS_ENTRY_NUM):
             rs_downstream[i].build(
                 rs=rs[i],

@@ -101,6 +101,7 @@ def get_test_files(name: str) -> dict:
     return {
         "hex": base / f"{name}.hex",    # 统一内存 hex 文件 (优先)
         "exe": base / f"{name}.exe",    # 旧格式的指令文件 (向后兼容)
+        "data": base / f"{name}.data",  # 旧格式的数据文件 (向后兼容)
         "elf": base / f"{name}.elf",    # ELF 文件 (可选)
         "ans": base / f"{name}.ans",
         "asm": base / f"{name}.asm",
@@ -179,12 +180,35 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
     files = get_test_files(name)
     stats = {"cycles": 0, "commits": 0, "fetches": 0, "branches": 0, "mispreds": 0, "sim_time": 0.0, "veri_time": 0.0, "veri_cycles": 0}
 
-    # 查找内存文件：优先 .hex，然后 .exe，最后 .elf
+    # 读取配置（需要提前读取以获取 data_base）
+    config = read_config(files["config"])
+    data_base = config.get("memory", {}).get("data_base", 0x2000)  # 默认 0x2000
+    data_base_words = data_base // 4  # 转换为字地址
+
+    # 查找内存文件：优先 .hex，然后 .exe + .data，最后 .elf
     memory_src = None
     if files["hex"].exists():
         memory_src = files["hex"]
     elif files["exe"].exists():
-        memory_src = files["exe"]
+        # 旧格式：合并 .exe 和 .data 文件到统一内存
+        # 读取指令
+        exe_lines = files["exe"].read_text().strip().split('\n')
+        # 创建统一内存（足够大以容纳指令和数据）
+        memory_lines = ['00000000'] * (data_base_words + 1024)  # 预留空间
+        # 填入指令（从地址 0 开始）
+        for i, line in enumerate(exe_lines):
+            if i < len(memory_lines):
+                memory_lines[i] = line.strip()
+        # 填入数据（从 data_base 开始）
+        if files["data"].exists():
+            data_lines = files["data"].read_text().strip().split('\n')
+            for i, line in enumerate(data_lines):
+                idx = data_base_words + i
+                if idx < len(memory_lines):
+                    memory_lines[idx] = line.strip()
+        # 写入临时内存文件
+        MEMORY_FILE.write_text('\n'.join(memory_lines))
+        memory_src = MEMORY_FILE  # 已经直接写入目标
     elif files["elf"].exists():
         # 从 ELF 生成 hex
         import tempfile
@@ -219,7 +243,7 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
     if not files["ans"].exists():
         return False, f"missing {name}.ans", stats
 
-    config = read_config(files["config"])
+    # config 已经在前面读取过了
     if sim_threshold is None:
         sim_threshold = config.get("simulator", {}).get("sim_threshold", 10000)
     if idle_threshold is None:
@@ -229,8 +253,9 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
     if expected is None:
         return False, f"cannot parse expected value from {name}.ans", stats
 
-    # 将内存文件复制到工作区
-    shutil.copyfile(memory_src, MEMORY_FILE)
+    # 将内存文件复制到工作区（如果还没复制的话）
+    if memory_src != MEMORY_FILE:
+        shutil.copyfile(memory_src, MEMORY_FILE)
     if LOG_FILE.exists():
         LOG_FILE.unlink()
 
