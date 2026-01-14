@@ -70,28 +70,29 @@ class LSU(Module):
         full_word = unified_mem.dout[0].bitcast(UInt(32))
         
         # 根据地址低 2 位选择字节/半字
-        byte_offset = LSU_signal.address[0:2].bitcast(Bits(2))
-        byte0 = full_word[0:8].bitcast(Bits(8))
-        byte1 = full_word[8:16].bitcast(Bits(8))
-        byte2 = full_word[16:24].bitcast(Bits(8))
-        byte3 = full_word[24:32].bitcast(Bits(8))
+        # 注意：Assassyn slice [l:r] 包含 r，所以 [0:1] 是 2 位
+        byte_offset = LSU_signal.address[0:1].bitcast(Bits(2))
+        byte0 = full_word[0:7].bitcast(Bits(8))
+        byte1 = full_word[8:15].bitcast(Bits(8))
+        byte2 = full_word[16:23].bitcast(Bits(8))
+        byte3 = full_word[24:31].bitcast(Bits(8))
         
         selected_byte = (byte_offset == Bits(2)(0)).select(byte0,
                         (byte_offset == Bits(2)(1)).select(byte1,
                         (byte_offset == Bits(2)(2)).select(byte2, byte3)))
         
-        byte_sign_bit = selected_byte[7:8].bitcast(Bits(1))
+        byte_sign_bit = selected_byte[7:7].bitcast(Bits(1))
         byte_sext = concat(LSU_signal.is_load_signed.select(
                         byte_sign_bit.select(Bits(24)(0xFFFFFF), Bits(24)(0)),
                         Bits(24)(0)),
                     selected_byte).bitcast(UInt(32))
         
-        half_offset = LSU_signal.address[1:2].bitcast(Bits(1))
-        low_half = full_word[0:16].bitcast(Bits(16))
-        high_half = full_word[16:32].bitcast(Bits(16))
+        half_offset = LSU_signal.address[1:1].bitcast(Bits(1))
+        low_half = full_word[0:15].bitcast(Bits(16))
+        high_half = full_word[16:31].bitcast(Bits(16))
         selected_half = half_offset.select(high_half, low_half)
         
-        half_sign_bit = selected_half[15:16].bitcast(Bits(1))
+        half_sign_bit = selected_half[15:15].bitcast(Bits(1))
         half_sext = concat(LSU_signal.is_load_signed.select(
                         half_sign_bit.select(Bits(16)(0xFFFF), Bits(16)(0)),
                         Bits(16)(0)),
@@ -140,20 +141,21 @@ class PartialStore_downstream(Downstream):
         full_word = unified_mem.dout[0].bitcast(UInt(32))
         
         # 提取各个字节
-        byte0 = full_word[0:8].bitcast(Bits(8))
-        byte1 = full_word[8:16].bitcast(Bits(8))
-        byte2 = full_word[16:24].bitcast(Bits(8))
-        byte3 = full_word[24:32].bitcast(Bits(8))
+        # 注意：Assassyn slice [l:r] 包含 r，所以 [0:7] 是 8 位
+        byte0 = full_word[0:7].bitcast(Bits(8))
+        byte1 = full_word[8:15].bitcast(Bits(8))
+        byte2 = full_word[16:23].bitcast(Bits(8))
+        byte3 = full_word[24:31].bitcast(Bits(8))
         
         # 提取各个半字
-        low_half = full_word[0:16].bitcast(Bits(16))
-        high_half = full_word[16:32].bitcast(Bits(16))
+        low_half = full_word[0:15].bitcast(Bits(16))
+        high_half = full_word[16:31].bitcast(Bits(16))
         
         # 从状态机获取信息
-        ps_byte_offset = ps.address[0][0:2].bitcast(Bits(2))
-        ps_half_offset = ps.address[0][1:2].bitcast(Bits(1))
-        ps_new_byte = ps.rs2_value[0][0:8].bitcast(Bits(8))
-        ps_new_half = ps.rs2_value[0][0:16].bitcast(Bits(16))
+        ps_byte_offset = ps.address[0][0:1].bitcast(Bits(2))
+        ps_half_offset = ps.address[0][1:1].bitcast(Bits(1))
+        ps_new_byte = ps.rs2_value[0][0:7].bitcast(Bits(8))
+        ps_new_half = ps.rs2_value[0][0:15].bitcast(Bits(16))
         
         # 修改字节
         sb_byte0 = (ps_byte_offset == Bits(2)(0)).select(ps_new_byte, byte0)
