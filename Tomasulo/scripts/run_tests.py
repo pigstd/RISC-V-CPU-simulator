@@ -2,12 +2,14 @@
 """
 Run test cases in test/test_suite against the Tomasulo simulator (Python simulator only).
 
-Test layout (same as scripts/run_tests.py for the 5-stage CPU):
-- <name>.exe   : instruction memory hex file
-- <name>.data  : data memory hex file (may be empty or missing)
+Test layout (Von Neumann Architecture):
+- <name>.hex   : unified memory hex file (instructions + data)
+- <name>.elf   : ELF file (optional, for debugging)
 - <name>.ans   : expected a0 value (decimal)
 - <name>.asm   : disassembly for reference
-- <name>.config.json : optional config with data_base / sim thresholds
+- <name>.config.json : optional config with sim thresholds
+
+Program termination: sb x0, -1(x0) (write byte 0 to 0xFFFFFFFF)
 
 Usage:
     python Tomasulo/run_tests.py               # run all tests
@@ -36,8 +38,8 @@ SRC_DIR = PROJ_ROOT / "src"
 WORKSPACE_DIR = SRC_DIR / "workspace"
 SIM_ENTRY = SRC_DIR / "main.py"
 
-WORKLOAD_FILE = WORKSPACE_DIR / "workload.exe"
-DATA_FILE = WORKSPACE_DIR / "data.mem"
+# 统一内存文件名
+MEMORY_FILE = WORKSPACE_DIR / "memory.hex"
 LOG_FILE = WORKSPACE_DIR / "log"
 
 # Ensure workspace directory exists
@@ -70,13 +72,21 @@ def discover_tests():
         for entry in sorted(TEST_SUITE_DIR.iterdir()):
             if entry.is_dir():
                 name = entry.name
+                # 优先使用 .hex 文件，回退到 .exe 文件
+                hex_file = entry / f"{name}.hex"
                 exe_file = entry / f"{name}.exe"
+                elf_file = entry / f"{name}.elf"
                 ans_file = entry / f"{name}.ans"
-                if exe_file.exists() and ans_file.exists():
+                if (hex_file.exists() or exe_file.exists() or elf_file.exists()) and ans_file.exists():
                     tests.append(name)
-    # Also accept flat layout under test/: <name>.exe + <name>.ans
+    # Also accept flat layout under test/: <name>.hex or <name>.exe + <name>.ans
     TEST_DIR = REPO_ROOT / "test"
     if TEST_DIR.exists():
+        for hex_file in sorted(TEST_DIR.glob("*.hex")):
+            name = hex_file.stem
+            ans = TEST_DIR / f"{name}.ans"
+            if ans.exists() and name not in tests:
+                tests.append(name)
         for exe in sorted(TEST_DIR.glob("*.exe")):
             name = exe.stem
             ans = TEST_DIR / f"{name}.ans"
@@ -89,8 +99,9 @@ def get_test_files(name: str) -> dict:
     """Return paths to the files for a given test name."""
     base = TEST_SUITE_DIR / name
     return {
-        "exe": base / f"{name}.exe",
-        "data": base / f"{name}.data",
+        "hex": base / f"{name}.hex",    # 统一内存 hex 文件 (优先)
+        "exe": base / f"{name}.exe",    # 旧格式的指令文件 (向后兼容)
+        "elf": base / f"{name}.elf",    # ELF 文件 (可选)
         "ans": base / f"{name}.ans",
         "asm": base / f"{name}.asm",
         "config": base / f"{name}.config.json",
@@ -100,7 +111,7 @@ def get_test_files(name: str) -> dict:
 def read_config(config_file: Path) -> dict:
     """Load optional config file; fall back to defaults."""
     default = {
-        "memory": {"data_base": 0x2000},
+        "memory": {},  # 统一内存，不需要 data_base
         "simulator": {"sim_threshold": 10000, "idle_threshold": 5000},
     }
     if config_file.exists():
@@ -168,8 +179,43 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
     files = get_test_files(name)
     stats = {"cycles": 0, "commits": 0, "fetches": 0, "branches": 0, "mispreds": 0, "sim_time": 0.0, "veri_time": 0.0, "veri_cycles": 0}
 
-    if not files["exe"].exists():
-        return False, f"missing {name}.exe", stats
+    # 查找内存文件：优先 .hex，然后 .exe，最后 .elf
+    memory_src = None
+    if files["hex"].exists():
+        memory_src = files["hex"]
+    elif files["exe"].exists():
+        memory_src = files["exe"]
+    elif files["elf"].exists():
+        # 从 ELF 生成 hex
+        import tempfile
+        with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as tmp:
+            tmp_bin = tmp.name
+        try:
+            subprocess.run(
+                ["riscv64-unknown-elf-objcopy", "-O", "binary", str(files["elf"]), tmp_bin],
+                check=True, capture_output=True
+            )
+            # 读取二进制并转换为 hex
+            with open(tmp_bin, 'rb') as f:
+                data = f.read()
+            # 填充到 4 字节对齐
+            while len(data) % 4 != 0:
+                data += b'\x00'
+            hex_lines = []
+            for i in range(0, len(data), 4):
+                word = int.from_bytes(data[i:i+4], 'little')
+                hex_lines.append(f"{word:08x}")
+            memory_src = files["hex"]  # 临时写入
+            memory_src.write_text('\n'.join(hex_lines))
+        except Exception as e:
+            return False, f"failed to convert ELF: {e}", stats
+        finally:
+            import os
+            if os.path.exists(tmp_bin):
+                os.remove(tmp_bin)
+    
+    if memory_src is None:
+        return False, f"missing {name}.hex or {name}.exe or {name}.elf", stats
     if not files["ans"].exists():
         return False, f"missing {name}.ans", stats
 
@@ -178,18 +224,13 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
         sim_threshold = config.get("simulator", {}).get("sim_threshold", 10000)
     if idle_threshold is None:
         idle_threshold = config.get("simulator", {}).get("idle_threshold", 5000)
-    data_base = config.get("memory", {}).get("data_base", 0x2000)
 
     expected = read_expected(files["ans"])
     if expected is None:
         return False, f"cannot parse expected value from {name}.ans", stats
 
-    # Stage memory files into Tomasulo workspace
-    shutil.copyfile(files["exe"], WORKLOAD_FILE)
-    if files["data"].exists() and files["data"].stat().st_size > 0:
-        shutil.copyfile(files["data"], DATA_FILE)
-    else:
-        DATA_FILE.write_text("")
+    # 将内存文件复制到工作区
+    shutil.copyfile(memory_src, MEMORY_FILE)
     if LOG_FILE.exists():
         LOG_FILE.unlink()
 
@@ -200,8 +241,6 @@ def run_test(name: str, sim_threshold: int = None, idle_threshold: int = None, v
         str(sim_threshold),
         "--idle-threshold",
         str(idle_threshold),
-        "--data-base",
-        hex(data_base),
     ]
     if not use_verilator:
         cmd.append("--no-verilator")

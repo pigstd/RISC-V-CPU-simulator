@@ -25,20 +25,28 @@ LSU_CBD_signal = Record(
     store_data = UInt(32), # store 数据
 )
 
-# 在 async_call 这个 LSU 前就应该 build 好 dcache，这样直接拿数据即可
+# LSU 处理 load/store 请求
+# 在统一内存架构中，LSU 不直接访问 SRAM，而是输出访问请求给 MemoryArbiter
 class LSU(Module):
     def __init__(self):
         super().__init__(ports = {
             "lsu_signal" : Port(LSU_signal),
         })
     @module.combinational
-    def build(self, dcache : SRAM):
+    def build(self, unified_mem: SRAM):
+        """
+        LSU build: 处理 load/store 请求
+        unified_mem: 统一内存，LSU 从中读取 load 数据
+        """
         LSU_signal = self.pop_all_ports(True)
         log("LSU: req is_load={} is_store={} addr=0x{:08x} rs2=0x{:08x} rob_idx={}", LSU_signal.is_load, LSU_signal.is_store, LSU_signal.address, LSU_signal.rs2_value, LSU_signal.ROB_idx)
+        
+        # 从统一内存读取数据（load 操作）
+        # 注意：实际的内存访问由 MemoryArbiter 处理，这里只是读取已经准备好的数据
         return LSU_CBD_signal.bundle(
             ROB_idx = LSU_signal.ROB_idx,
             rd_data = LSU_signal.is_load.select(
-                dcache.dout[0].bitcast(UInt(32)),
+                unified_mem.dout[0].bitcast(UInt(32)),
                 UInt(32)(0),
             ),
             valid = Bits(1)(1),
