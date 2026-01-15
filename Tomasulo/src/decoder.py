@@ -171,12 +171,24 @@ def decoder_logic(inst, reg_pending: Union[RegArray, 'RAT'], regs: RegArray
     # 分支预测：B指令和JAL可以预测（PC+offset），JALR不能预测
     is_predictable_branch = is_B | is_jal
 
+    # 内存访问宽度：00=byte(lb/lbu/sb), 01=half(lh/lhu/sh), 10=word(lw/sw)
+    is_byte = (is_eq.get("lb", Bits(1)(0)) | is_eq.get("lbu", Bits(1)(0)) |
+               is_eq.get("sb", Bits(1)(0)))
+    is_half = (is_eq.get("lh", Bits(1)(0)) | is_eq.get("lhu", Bits(1)(0)) |
+               is_eq.get("sh", Bits(1)(0)))
+    mem_width = is_byte.select(Bits(2)(0),  # byte
+                is_half.select(Bits(2)(1),  # half
+                               Bits(2)(2))) # word (default)
+    
+    # 有符号加载：lb/lh 需要符号扩展，lbu/lhu/lw 不需要
+    is_load_signed = is_eq.get("lb", Bits(1)(0)) | is_eq.get("lh", Bits(1)(0))
+
     # log("decoder: rs1_used = {} , rs1 = {}", rs1_used, rs1)
     # log("decoder: rs2_used = {} , rs2 = {}", rs2_used, rs2)
     # log("decoder: rd_used = {} , rd = {}", rd_used, rd)
     # log("decoder: imm_used = {} , imm = {}", imm_used, imm)
     # log("decoder: mem_read = {} , mem_write = {} , is_branch = {} , branch_type = {}", mem_read, mem_write, is_branch, branch_type)
-    log("decoder: alu_type(onehot)={:019b} is_mul={}", alu_type, is_M)
+    log("decoder: alu_type(onehot)={:019b} is_mul={} mem_width={} is_load_signed={}", alu_type, is_M, mem_width, is_load_signed)
 
     return deocder_signals.bundle(
         rs1=rs1,
@@ -206,4 +218,6 @@ def decoder_logic(inst, reg_pending: Union[RegArray, 'RAT'], regs: RegArray
         is_predictable_branch=is_predictable_branch,
         is_B=is_B,  # 条件分支 B 类型指令
         is_mul=is_M,  # M 扩展乘法指令
+        mem_width=mem_width,  # 内存访问宽度
+        is_load_signed=is_load_signed,  # 有符号加载
     )

@@ -30,7 +30,9 @@ class Commiter(Module):
         # 分支预测错误检测（用于日志，实际 flush 由 FetchControl Downstream 触发）
         predicted_taken = rob._read_predicted_taken(head)
         actual_taken = rob._read_actual_taken(head)
-        is_B_branch = is_branch_head & (~is_jalr_head)
+        is_jal_head = rob._read_is_jal(head)
+        # 只有 B 类型条件分支（非 JAL、非 JALR）才检查 misprediction
+        is_B_branch = is_branch_head & (~is_jalr_head) & (~is_jal_head)
         b_mispredicted = is_B_branch & (predicted_taken != actual_taken)
         mispredicted = can_commit & b_mispredicted
         

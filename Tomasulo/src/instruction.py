@@ -293,4 +293,8 @@ deocder_signals = Record(
     is_predictable_branch = Bits(1),  # B 或 JAL，可以预测
     # M 扩展乘法指令
     is_mul = Bits(1),  # 是否为乘法指令（需要发送到 MUL 单元）
+    # 内存访问宽度：00=byte, 01=half, 10=word
+    mem_width = Bits(2),
+    # 有符号加载：1=有符号(lb/lh), 0=无符号(lbu/lhu/lw)
+    is_load_signed = Bits(1),
 )

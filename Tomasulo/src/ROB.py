@@ -160,6 +160,7 @@ class ROB:
         self.is_syscall = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
         self.is_store = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
         self.is_jalr = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
+        self.is_jal = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
         self.predicted_taken = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
         # 分支执行结果（由 ALU 写入，commit 时用于检测 mispredicted）
         self.actual_taken = [RegArray(Bits(1), 1, initializer=[0]) for _ in range(FIFO_SIZE)]
@@ -218,6 +219,13 @@ class ROB:
             result = (idx == UInt(ROB_IDX_WIDTH)(i)).select(self.is_jalr[i][0], result)
         return result
     
+    def _read_is_jal(self, idx: Value) -> Value:
+        """辅助方法：通过动态索引读取 is_jal"""
+        result = Bits(1)(0)
+        for i in range(FIFO_SIZE):
+            result = (idx == UInt(ROB_IDX_WIDTH)(i)).select(self.is_jal[i][0], result)
+        return result
+    
     def _read_predicted_taken(self, idx: Value) -> Value:
         """辅助方法：通过动态索引读取 predicted_taken"""
         result = Bits(1)(0)
@@ -274,6 +282,12 @@ class ROB:
         for i in range(FIFO_SIZE):
             with Condition(idx == UInt(ROB_IDX_WIDTH)(i)):
                 self.is_jalr[i][0] <= val
+    
+    def _write_is_jal(self, idx: Value, val: Value):
+        """辅助方法：通过动态索引写入 is_jal"""
+        for i in range(FIFO_SIZE):
+            with Condition(idx == UInt(ROB_IDX_WIDTH)(i)):
+                self.is_jal[i][0] <= val
     
     def _write_predicted_taken(self, idx: Value, val: Value):
         """辅助方法：通过动态索引写入 predicted_taken"""
@@ -338,6 +352,7 @@ class ROB:
             self.is_syscall[i][0] <= Bits(1)(0)
             self.is_store[i][0] <= Bits(1)(0)
             self.is_jalr[i][0] <= Bits(1)(0)
+            self.is_jal[i][0] <= Bits(1)(0)
             self.predicted_taken[i][0] <= Bits(1)(0)
             self.actual_taken[i][0] <= Bits(1)(0)
             self.actual_next_pc[i][0] <= UInt(32)(0)

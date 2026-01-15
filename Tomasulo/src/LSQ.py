@@ -28,11 +28,15 @@ class LSQEntry:
         self.imm = RegArray(UInt(32), 1, initializer=[0])
         # 是否发射给 LSU
         self.fired = RegArray(Bits(1), 1, initializer=[0])
+        # 内存访问宽度和符号扩展
+        self.mem_width = RegArray(Bits(2), 1, initializer=[0])   # 00=byte, 01=half, 10=word
+        self.is_load_signed = RegArray(Bits(1), 1, initializer=[0])  # 有符号加载
 
 
 class LSQ_downstream(Downstream):
     """
     接收所有广播信号更新 LSQ entry，并在 commit/flush 后清空。
+    sb/sh 需要两周期处理，第一周期发 load 请求，第二周期由 PartialStore_downstream 完成。
     """
     def __init__(self):
         super().__init__()
@@ -42,6 +46,7 @@ class LSQ_downstream(Downstream):
               lsq: LSQEntry,
               all_broadcasts: list,  # 所有广播信号 [(rob_idx, rd_data, valid), ...]
               lsu : LSU,
+              ps: PartialStoreState,  # sb/sh 状态机
               rob : ROB,
               regs: RegArray,
               issue_stall: Value,
@@ -84,31 +89,71 @@ class LSQ_downstream(Downstream):
             with Condition(~lsq.qk_valid[0] & (rob._read_busy(lsq.qk[0]) == Bits(1)(0))):
                 lsq.vk[0] <= regs[lsq.rs2_id[0]]
                 lsq.qk_valid[0] <= Bits(1)(1)
-        re = (lsq.busy[0] & (lsq.qj_valid[0] & lsq.qk_valid[0]) & (~lsq.fired[0]) & lsq.is_load[0] & rob.has_no_store())
+        
+        # 计算 store 是否是 partial store (sb/sh)
+        is_partial_store = lsq.is_store[0] & (lsq.mem_width[0] != Bits(2)(2))
+        is_full_word_store = lsq.is_store[0] & (lsq.mem_width[0] == Bits(2)(2))
+        
+        # 计算地址
+        store_addr = lsq.vj[0] + lsq.imm[0]
+        
+        # re 信号：load 或 sb/sh 第一周期的 load 请求
+        # 注意：sb/sh 第一周期需要发 load 请求，第二周期也需要保持 re（因为 PartialStore_downstream 需要读 dout）
+        re_for_load = lsq.busy[0] & (lsq.qj_valid[0] & lsq.qk_valid[0]) & (~lsq.fired[0]) & lsq.is_load[0] & rob.has_no_store()
+        re_for_partial_store_phase1 = lsq.busy[0] & (lsq.qj_valid[0] & lsq.qk_valid[0]) & (~lsq.fired[0]) & is_partial_store & (~ps.busy[0])
+        re_for_partial_store_phase2 = ps.busy[0]  # 第二周期继续读
+        re = re_for_load | re_for_partial_store_phase1 | re_for_partial_store_phase2
+        
         with Condition(lsq.busy[0] & (lsq.qj_valid[0] & lsq.qk_valid[0]) & (~lsq.fired[0])):
-            with Condition(lsq.is_store[0]):
-                log("LSQ fire store: rob_idx={} addr=0x{:08x} data=0x{:08x}", lsq.rob_idx[0], lsq.vj[0] + lsq.imm[0], lsq.vk[0])
+            # ===== 普通 sw (full word store) =====
+            with Condition(is_full_word_store):
+                log("LSQ fire store (sw): rob_idx={} addr=0x{:08x} data=0x{:08x}", lsq.rob_idx[0], store_addr, lsq.vk[0])
                 lsu.async_called(
                     lsu_signal=LSU_signal.bundle(
                         is_load=Bits(1)(0),
                         is_store=Bits(1)(1),
                         ROB_idx=lsq.rob_idx[0],
-                        address=lsq.vj[0] + lsq.imm[0],
+                        address=store_addr,
                         rs2_value=lsq.vk[0],
+                        mem_width=lsq.mem_width[0],
+                        is_load_signed=Bits(1)(0),
                     )
                 )
                 lsq.fired[0] <= Bits(1)(1)
+            
+            # ===== sb/sh (partial store) 第一周期 =====
+            with Condition(is_partial_store & (~ps.busy[0])):
+                log("LSQ fire sb/sh phase 1: rob_idx={} addr=0x{:08x} data=0x{:08x} mem_width={}", 
+                    lsq.rob_idx[0], store_addr, lsq.vk[0], lsq.mem_width[0])
+                # 设置状态机
+                ps.busy[0] <= Bits(1)(1)
+                ps.rob_idx[0] <= lsq.rob_idx[0].bitcast(UInt(ROB_IDX_WIDTH))
+                ps.address[0] <= store_addr
+                ps.rs2_value[0] <= lsq.vk[0]
+                ps.mem_width[0] <= lsq.mem_width[0]
+                # 标记 LSQ 已发射（但不调用 LSU，因为这只是发 load 请求）
+                lsq.fired[0] <= Bits(1)(1)
+                # 注意：不需要调用 lsu.async_called，因为我们只是发 load 请求
+                # MemoryArbiter 会根据 re 信号发送 load 请求
+            
+            # ===== 普通 load =====
             with Condition(lsq.is_load[0] & rob.has_no_store()):
-                log("LSQ fire load: rob_idx={} addr=0x{:08x}", lsq.rob_idx[0], lsq.vj[0] + lsq.imm[0])
+                log("LSQ fire load: rob_idx={} addr=0x{:08x} mem_width={} is_load_signed={}", 
+                    lsq.rob_idx[0], store_addr, lsq.mem_width[0], lsq.is_load_signed[0])
                 lsu.async_called(
                     lsu_signal=LSU_signal.bundle(
                         is_load=Bits(1)(1),
                         is_store=Bits(1)(0),
                         ROB_idx=lsq.rob_idx[0],
-                        address=lsq.vj[0] + lsq.imm[0],
+                        address=store_addr,
                         rs2_value=Bits(32)(0),
+                        mem_width=lsq.mem_width[0],
+                        is_load_signed=lsq.is_load_signed[0],
                     )
                 )
                 lsq.fired[0] <= Bits(1)(1)
-        # re address
-        return re, lsq.vj[0] + lsq.imm[0]
+        
+        # re 地址：load 使用 lsq 地址，partial store 第二周期使用 ps 地址
+        re_addr = ps.busy[0].select(ps.address[0], store_addr)
+        
+        return re, re_addr

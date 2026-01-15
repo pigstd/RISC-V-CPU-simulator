@@ -15,6 +15,7 @@ from .decoder import decoder_logic
 from .ROB import *
 from .RS import *
 from .LSQ import *
+from .lsu import PartialStoreState, PartialStore_downstream
 from .commit import *
 from .arbitrator import *
 from .multiplier import MultiplierRegs, MultiplierState, MUL_RSEntry, MUL_RS_downstream, MUL_signal, MUL_LATENCY, MUL_RS_NUM
@@ -30,41 +31,94 @@ IssueControl_signal = Record(
     stall_pc = UInt(32),         # stall 时的 PC
 )
 
-class MemeoryAccess(Downstream):
+# 程序终止地址：sb x0, -1(x0) 即往 0xFFFFFFFF 写入 byte 0
+HALT_ADDRESS = 0xFFFFFFFF
+
+class MemoryArbiter(Downstream):
+    """
+    统一内存仲裁器 (Von Neumann Architecture)
+    
+    处理指令取指和数据访问的仲裁：
+    - 优先级：数据写入 > 数据读取 > 指令取指
+    - 当有数据访问时，取指请求会被忽略（由 SRAM 自然处理）
+    - 检测 sb x0, -1(x0) (写入地址 0xFFFFFFFF) 作为程序终止信号
+    """
     def __init__(self):
         super().__init__()
+    
     @downstream.combinational
     def build(self,
-              dcache: SRAM,
-              data: Value,
-              mem_read: Value,
-              mem_write: Value,
-              read_addr: Value,
-              write_addr: Value,
-              data_base: Value,
+              unified_mem: SRAM,
+              # 数据访问信号
+              data_write: Value,      # store 操作
+              data_write_addr: Value,
+              data_write_data: Value,
+              data_read: Value,       # load 操作
+              data_read_addr: Value,
+              # 指令取指信号
+              fetch_re: Value,
+              fetch_addr: Value,
               ):
-        # Upstream modules may not have produced values in the first few cycles,
-        # so guard inputs with sensible defaults to avoid invalid reads.
-        read_addr = read_addr.optional(default=UInt(32)(0))
-        write_addr = write_addr.optional(default=UInt(32)(0))
-        data = data.optional(default=UInt(32)(0))
-        mem_write = mem_write.optional(default=Bits(1)(0))
-        # data_base 是常量输入，不需要 optional 包装
-        addr = mem_read.select(read_addr, write_addr)
-        # 将地址转为数据段内偏移（默认 data_base=0x2000），再对齐到字地址
-        word_addr = ((addr - data_base) >> UInt(32)(2)).bitcast(UInt(32))
-        conflict = mem_read & mem_write
-        with Condition(conflict):
-            log("MEM conflict: mem_read & mem_write both asserted, read_addr=0x{:08x} write_addr=0x{:08x}", read_addr, write_addr)
+        # 设置默认值
+        data_write = data_write.optional(default=Bits(1)(0))
+        data_write_addr = data_write_addr.optional(default=UInt(32)(0))
+        data_write_data = data_write_data.optional(default=UInt(32)(0))
+        data_read = data_read.optional(default=Bits(1)(0))
+        data_read_addr = data_read_addr.optional(default=UInt(32)(0))
+        fetch_re = fetch_re.optional(default=Bits(1)(0))
+        fetch_addr = fetch_addr.optional(default=UInt(32)(0))
+        
+        # 检测程序终止信号：写入地址 0xFFFFFFFF
+        is_halt = data_write & (data_write_addr == UInt(32)(HALT_ADDRESS))
+        with Condition(is_halt):
+            log("HALT: Program termination detected (sb x0, -1(x0))")
             finish()
-        dcache.build(
-            we = mem_write,
-            re = mem_read,
-            addr = word_addr.bitcast(Bits(dcache.addr_width)),
-            wdata = data.bitcast(Bits(32))
+        
+        # 仲裁逻辑：数据访问优先于取指
+        # 优先级：data_write > data_read > fetch
+        has_data_access = data_write | data_read
+        
+        # 选择访问类型
+        final_we = data_write
+        final_re = data_read | (fetch_re & ~has_data_access)
+        final_addr = data_write.select(
+            data_write_addr,
+            data_read.select(
+                data_read_addr,
+                fetch_addr
+            )
         )
+        final_wdata = data_write_data
+        
+        # 地址对齐到字地址 (除以4)
+        word_addr = (final_addr >> UInt(32)(2)).bitcast(UInt(32))
+        
+        log("MemArbiter: we={} re={} addr=0x{:08x} word_addr={} data_access={}",
+            final_we, final_re, final_addr, word_addr, has_data_access)
+        
+        # 取指被数据访问阻塞的信号
+        fetch_blocked = fetch_re & has_data_access
+        
+        # 冲突检测（同周期读写冲突）
+        conflict = data_write & data_read
+        with Condition(conflict):
+            log("MEM conflict: data_write & data_read both asserted")
+            finish()
+        
+        unified_mem.build(
+            we = final_we,
+            re = final_re,
+            addr = word_addr.bitcast(Bits(unified_mem.addr_width)),
+            wdata = final_wdata.bitcast(Bits(32))
+        )
+        
+        return fetch_blocked
 
 class Issuer(Module):
+    """
+    Issuer 模块：接收 PC 地址，输出 PC 和从统一内存读取的指令
+    在统一内存架构中，不直接访问 SRAM，而是从 unified_mem.dout 读取数据
+    """
     def __init__(self):
         super().__init__(
             ports={
@@ -73,10 +127,11 @@ class Issuer(Module):
         )
     @module.combinational
     def build(self,
-              icache: SRAM,
+              unified_mem: SRAM,
               ):
         pc_addr = self.pop_all_ports(True)
-        instr = icache.dout[0]
+        # 从统一内存读取指令（由 MemoryArbiter 调度）
+        instr = unified_mem.dout[0]
         re = (pc_addr != UInt(32)(0)).select(Bits(1)(1), Bits(1)(1))
         return pc_addr, instr, re
 class IsserImpl(Downstream):
@@ -161,18 +216,21 @@ class IsserImpl(Downstream):
         jalr_stall = is_jalr_issue
 
         # ========== 直接从 ROB 检测 commit 时的 mispredicted ==========
+        # 这样与 FetchControl 和 FlushControl 使用相同的检测逻辑
         head = rob.head[0]
         can_commit = rob._read_busy(head) & rob._read_ready(head)
         head_is_branch = rob._read_is_branch(head)
         head_is_jalr = rob._read_is_jalr(head)
+        head_is_jal = rob._read_is_jal(head)
         head_predicted_taken = rob._read_predicted_taken(head)
         head_actual_taken = rob._read_actual_taken(head)
         
-        head_is_B_branch = head_is_branch & (~head_is_jalr)
+        # 只有 B 类型条件分支（非 JAL、非 JALR）才检查 misprediction
+        head_is_B_branch = head_is_branch & (~head_is_jalr) & (~head_is_jal)
         head_b_mispredicted = head_is_B_branch & (head_predicted_taken != head_actual_taken)
         do_flush = can_commit & head_b_mispredicted
         
-        # flush 时不发射指令
+        # flush 时不发射指令（关键：阻止对 rob.tail 的写入）
         re = re & (~do_flush)
         
         with Condition(re == Bits(1)(1)):
@@ -195,6 +253,7 @@ class IsserImpl(Downstream):
                 rob._write_is_syscall(rob_idx, decoder_result.is_ecall | decoder_result.is_ebreak)
                 rob._write_is_store(rob_idx, decoder_result.mem_write)
                 rob._write_is_jalr(rob_idx, decoder_result.is_jalr)
+                rob._write_is_jal(rob_idx, decoder_result.is_jal)
                 
                 # 记录分支预测信息（使用 BHT 预测结果）
                 # JAL：总是预测跳转
@@ -266,7 +325,8 @@ class IsserImpl(Downstream):
                     )
 
                 with Condition(is_mem):
-                    log("issuer -> LSQ: rob_idx={} rd={} rs1_dep={} rs2_dep={}", rob_idx, decoder_result.rd, qj, qk)
+                    log("issuer -> LSQ: rob_idx={} rd={} rs1_dep={} rs2_dep={} mem_width={} is_load_signed={}", 
+                        rob_idx, decoder_result.rd, qj, qk, decoder_result.mem_width, decoder_result.is_load_signed)
                     lsq.busy[0] <= Bits(1)(1)
                     lsq.is_load[0] <= decoder_result.mem_read
                     lsq.is_store[0] <= decoder_result.mem_write
@@ -280,6 +340,8 @@ class IsserImpl(Downstream):
                     lsq.vk[0] <= rs2_val
                     lsq.rs2_id[0] <= decoder_result.rs2
                     lsq.imm[0] <= decoder_result.imm.bitcast(UInt(32))
+                    lsq.mem_width[0] <= decoder_result.mem_width
+                    lsq.is_load_signed[0] <= decoder_result.is_load_signed
                 with Condition(~is_mem & ~is_mul):
                     # 非内存、非乘法指令 -> 发送到 ALU RS
                     RS_select = Bits(RS_NUM_WIDTH)(RS_MAX)
@@ -415,12 +477,14 @@ class FetchControl(Downstream):
         can_commit = rob._read_busy(head) & rob._read_ready(head)
         is_branch_head = rob._read_is_branch(head)
         is_jalr_head = rob._read_is_jalr(head)
+        is_jal_head = rob._read_is_jal(head)  # 需要排除 JAL
         predicted_taken = rob._read_predicted_taken(head)
         actual_taken = rob._read_actual_taken(head)
         actual_next_pc = rob._read_actual_next_pc(head)
         
         # B 类型条件分支：比较 predicted_taken 和 actual_taken
-        is_B_branch = is_branch_head & (~is_jalr_head)
+        # 只有 B 类型（非 JAL、非 JALR）才检查 misprediction
+        is_B_branch = is_branch_head & (~is_jalr_head) & (~is_jal_head)
         b_mispredicted = is_B_branch & (predicted_taken != actual_taken)
         
         # commit 时检测到 mispredicted
@@ -462,11 +526,17 @@ class FetchControl(Downstream):
 
 
 class FetcherImpl(Downstream):
+    """
+    取指实现：计算取指地址和使能信号
+    在统一内存架构中，输出取指请求给 MemoryArbiter
+    
+    注意：取指请求可能被数据访问抢占，此时需要重试
+    使用寄存器跟踪上一周期是否被抢占，如果被抢占则重新取同一条指令
+    """
     def __init__(self):
         super().__init__()
     @downstream.combinational
     def build(self,
-            icache: SRAM,
             pc_reg: RegArray,
             pc_addr: Value,
             # FetchControl 的输出
@@ -478,6 +548,9 @@ class FetcherImpl(Downstream):
             restart_fetch: Value,
             target_pc: Value,
             stall_pc: Value,
+            # 数据访问信号（用于判断是否会被阻塞）
+            data_write: Value,  # store 操作
+            data_read: Value,   # load 操作
             issuer: Issuer):
         
         # 设置默认值
@@ -490,22 +563,33 @@ class FetcherImpl(Downstream):
         target_pc = target_pc.optional(default=UInt(32)(0))
         stall_pc = stall_pc.optional(default=UInt(32)(0))
         pc_addr = pc_addr.optional(default=UInt(32)(0))
+        data_write = data_write.optional(default=Bits(1)(0))
+        data_read = data_read.optional(default=Bits(1)(0))
+        
+        # 计算是否有数据访问（会阻塞取指）
+        has_data_access = data_write | data_read
         
         # 取指使能寄存器：跟踪是否处于停止状态
         re_reg = RegArray(Bits(1), 1, initializer=[1])
+        # 保存被阻塞时的 PC
+        blocked_pc_reg = RegArray(UInt(32), 1, initializer=[0])
+        # 上一周期是否被阻塞
+        was_blocked_reg = RegArray(Bits(1), 1, initializer=[0])
+        was_fetch_blocked = was_blocked_reg[0]
         
         # 判断是否从停止状态恢复
         was_stopped = ~re_reg[0]
         resume_from_stop = was_stopped & restart_fetch
         
         # 计算最终的取指 PC
-        # 1. flush/jalr_resume: 跳转到 target_pc
-        # 2. predict: 跳转到预测目标
-        # 3. stall: 保持 stall_pc
-        # 4. normal: 使用当前 pc_addr
-        fetch_pc = do_stall.select(stall_pc,
-                   do_jump.select(target_pc,
-                   resume_from_stop.select(target_pc, pc_addr)))
+        # 如果上一周期被阻塞，需要重新取那条指令
+        # 优先级：flush/jalr_resume > blocked_retry > predict > stall > normal
+        fetch_pc = do_flush.select(target_pc,
+                   restart_fetch.select(target_pc,
+                   was_fetch_blocked.select(blocked_pc_reg[0],  # 被阻塞时重试上一个地址
+                   do_predict.select(target_pc,
+                   do_stall.select(stall_pc,
+                   resume_from_stop.select(target_pc, pc_addr))))))
         
         # 计算取指使能
         # 停止条件：jalr_stall（且不是在恢复）
@@ -517,22 +601,34 @@ class FetcherImpl(Downstream):
         
         re_reg[0] <= re
         
-        # 构建 icache 访问
-        word_addr = (fetch_pc >> UInt(32)(2)).bitcast(UInt(32))
-        icache.build(we = Bits(1)(0),
-                     re = re,
-                     addr = word_addr.bitcast(Bits(icache.addr_width)),
-                     wdata = Bits(32)(0))
+        # 保存当前取指 PC 以便被阻塞时重试
+        blocked_pc_reg[0] <= fetch_pc
         
-        log("fetcherimpl: fetch_pc=0x{:08x} do_stall={} do_jump={} restart={} re={}", 
-            fetch_pc, do_stall, do_jump, restart_fetch, re)
+        # 当前周期是否会被阻塞
+        will_be_blocked = re & has_data_access
+        was_blocked_reg[0] <= will_be_blocked
         
-        with Condition(re == Bits(1)(1)):
+        log("fetcherimpl: fetch_pc=0x{:08x} do_stall={} do_jump={} restart={} re={} was_blocked={} will_block={}", 
+            fetch_pc, do_stall, do_jump, restart_fetch, re, was_fetch_blocked, will_be_blocked)
+        
+        # 只有在未被阻塞且取指使能时才更新 PC 和调用 issuer
+        effective_fetch = re & (~was_fetch_blocked) & (~has_data_access)
+        with Condition(effective_fetch == Bits(1)(1)):
             # 更新 PC 寄存器
             next_pc = do_jump.select(target_pc + UInt(32)(4), fetch_pc + UInt(32)(4))
             pc_reg[0] <= next_pc
             # 将当前 PC 传递给 issuer
             issuer.async_called(pc_addr=fetch_pc)
+        
+        # 被阻塞重试时，也需要发送取指请求（PC 不变）
+        with Condition((re == Bits(1)(1)) & was_fetch_blocked & (~has_data_access)):
+            # 重新发送取指请求，同时更新 PC
+            next_pc = do_jump.select(target_pc + UInt(32)(4), fetch_pc + UInt(32)(4))
+            pc_reg[0] <= next_pc
+            issuer.async_called(pc_addr=fetch_pc)
+        
+        # 返回取指请求信号（给 MemoryArbiter 使用）
+        return re, fetch_pc
 
 
 class Driver(Module):
@@ -576,6 +672,7 @@ class FlushControl(Downstream):
               rs: list[RSEntry],
               mul_rs: list[MUL_RSEntry],  # 乘法保留站（2个）
               lsq: LSQEntry,
+              ps: PartialStoreState,  # sb/sh 状态机
               metadata: Value):
         do_flush = do_flush.optional(default=Bits(1)(0))
         metadata = metadata.optional(default=UInt(8)(0))
@@ -625,22 +722,29 @@ class FlushControl(Downstream):
             lsq.fired[0] <= Bits(1)(0)
             lsq.qj_valid[0] <= Bits(1)(0)
             lsq.qk_valid[0] <= Bits(1)(0)
+            
+            # 6. 清空 sb/sh 状态机
+            ps.busy[0] <= Bits(1)(0)
 
 
 current_path = os.path.dirname(os.path.abspath(__file__))
 workspace = f'{current_path}/workspace/'
 
-def build_CPU(depth_log=18, data_base=0x2000):
+def build_CPU(depth_log=18):
+    """
+    构建 CPU (冯诺依曼架构，统一内存)
+    
+    使用单一 unified RAM 存储指令和数据，通过 MemoryArbiter 进行仲裁。
+    内存文件: workspace/memory.hex (合并的指令+数据)
+    """
     sys = SysBuilder("CPU")
     with sys:
-        icache = SRAM(width= 32,
-                      depth= 1 << depth_log,
-                      init_file= f"{workspace}/workload.exe")
-        icache.name = "icache"
-        dcache = SRAM(width= 32,
-                      depth= 1 << depth_log,
-                      init_file= f"{workspace}/data.mem")
-        dcache.name = "dcache"
+        # 统一内存 (Von Neumann Architecture)
+        # 存储指令和数据在同一个 RAM 中
+        unified_mem = SRAM(width= 32,
+                           depth= 1 << depth_log,
+                           init_file= f"{workspace}/memory.hex")
+        unified_mem.name = "unified_mem"
         
         regs = RegArray(UInt(32), 32, initializer=[0]*32)
         # 使用新的 RAT 类（32个独立RegArray）
@@ -666,7 +770,9 @@ def build_CPU(depth_log=18, data_base=0x2000):
         lsq = LSQEntry()
         lsq_downstream = LSQ_downstream()
         lsu = LSU()
-        mem_access = MemeoryAccess()
+        partial_store_state = PartialStoreState()  # sb/sh 状态机
+        partial_store_downstream = PartialStore_downstream()  # sb/sh 第二周期处理
+        mem_arbiter = MemoryArbiter()  # 统一内存仲裁器
         cdb_arbitrator = CDB_Arbitrator()
         committer = Commiter()
         fetcherimpl = FetcherImpl()
@@ -683,7 +789,8 @@ def build_CPU(depth_log=18, data_base=0x2000):
             rat = rat,  # 传入 RAT 对象
         )
 
-        lsu_cbd_signal = lsu.build(dcache=dcache)
+        # LSU 现在使用统一内存
+        lsu_cbd_signal = lsu.build(unified_mem=unified_mem)
         alu_cbd_signal_list = []
         for i in range(RS_ENTRY_NUM):
             alu_cbd_signal_list.append(alu[i].build())
@@ -712,10 +819,21 @@ def build_CPU(depth_log=18, data_base=0x2000):
             metadata=metadata,
         )
         
-        # 构建所有广播信号列表：4 个 ALU + 1 个 LSU + 2 个乘法器 = 7 条
-        all_broadcasts = list(alu_broadcasts) + [lsu_broadcast] + mul_broadcasts
+        # PartialStore downstream - 处理 sb/sh 第二周期
+        # 注意：必须在构建 all_broadcasts 之前调用，这样 ps_broadcast 可以包含在广播列表中
+        ps_valid, ps_rob_idx, ps_store_data = partial_store_downstream.build(
+            ps=partial_store_state,
+            unified_mem=unified_mem,
+            rob=rob,  # 直接写入 ROB
+            metadata=metadata,
+        )
+        ps_broadcast = (ps_rob_idx, ps_store_data, ps_valid)
         
-        issue_pc_addr, instr, re = issuer.build(icache=icache)
+        # 构建所有广播信号列表：4 个 ALU + 1 个 LSU + 2 个乘法器 + 1 个 partial store = 8 条
+        all_broadcasts = list(alu_broadcasts) + [lsu_broadcast] + mul_broadcasts + [ps_broadcast]
+        
+        # Issuer 使用统一内存
+        issue_pc_addr, instr, re = issuer.build(unified_mem=unified_mem)
         
         # Issue 产生预测控制信号（使用 BHT 预测）
         # Issue 产生预测控制信号（使用 BHT 预测），直接读取 ROB 检测 flush
@@ -759,21 +877,23 @@ def build_CPU(depth_log=18, data_base=0x2000):
             rs=rs,
             mul_rs=mul_rs,  # 添加乘法保留站
             lsq=lsq,
+            ps=partial_store_state,  # sb/sh 状态机
             metadata=metadata,
         )
         
-        # LSQ downstream - 监听所有广播线
+        # LSQ downstream - 监听所有广播线（包括 partial store 广播）
         lsq_re, read_addr = lsq_downstream.build(
             lsq=lsq,
             all_broadcasts=all_broadcasts,  # 所有广播信号
             lsu=lsu,
+            ps=partial_store_state,  # sb/sh 状态机
             rob=rob,
             regs=regs,
             issue_stall=do_stall,
             metadata=metadata,
         )
         
-        # RS downstreams - 监听所有 7 条广播线
+        # RS downstreams - 监听所有 8 条广播线
         for i in range(RS_ENTRY_NUM):
             rs_downstream[i].build(
                 rs=rs[i],
@@ -792,20 +912,9 @@ def build_CPU(depth_log=18, data_base=0x2000):
                 metadata=metadata,
             )
 
-        # Memory access
-        mem_access.build(
-            dcache=dcache,
-            data=mem_data,
-            mem_read=lsq_re,
-            mem_write=mem_we,
-            read_addr=read_addr,
-            write_addr=mem_addr,
-            data_base=UInt(32)(data_base),
-        )
-        
-        # FetcherImpl 使用新的控制信号
-        fetcherimpl.build(
-            icache=icache,
+        # FetcherImpl 计算取指请求
+        # 传递数据访问信号，让 FetcherImpl 内部判断是否会被阻塞
+        fetch_re, fetch_addr = fetcherimpl.build(
             pc_reg=pc_reg,
             pc_addr=pc_addr,
             do_flush=do_flush,
@@ -816,8 +925,24 @@ def build_CPU(depth_log=18, data_base=0x2000):
             restart_fetch=restart_fetch,
             target_pc=target_pc,
             stall_pc=stall_pc,
+            data_write=mem_we,    # store 操作
+            data_read=lsq_re,     # load 操作
             issuer=issuer,
         )
+        
+        # 统一内存仲裁器：处理取指和数据访问的仲裁
+        # 优先级：数据写入 > 数据读取 > 取指
+        fetch_blocked = mem_arbiter.build(
+            unified_mem=unified_mem,
+            data_write=mem_we,
+            data_write_addr=mem_addr,
+            data_write_data=mem_data,
+            data_read=lsq_re,
+            data_read_addr=read_addr,
+            fetch_re=fetch_re,
+            fetch_addr=fetch_addr,
+        )
+        
     return sys
 
 def main():
@@ -827,14 +952,12 @@ def main():
     parser = argparse.ArgumentParser(description="Run CPU simulator")
     parser.add_argument("--sim-threshold", type=int, default=100, help="max simulation steps")
     parser.add_argument("--idle-threshold", type=int, default=100, help="idle cycles before stop")
-    parser.add_argument("--data-base", type=lambda x: int(x, 0), default=0x2000, 
-                        help="data segment base address (default: 0x2000)")
     parser.add_argument("--no-verilator", action="store_true", help="skip running verilator")
     args = parser.parse_args()
 
-    print(f"Config: data_base=0x{args.data_base:x}, sim_threshold={args.sim_threshold}, idle_threshold={args.idle_threshold}")
+    print(f"Config: sim_threshold={args.sim_threshold}, idle_threshold={args.idle_threshold}")
 
-    sys = build_CPU(depth_log = 18, data_base=args.data_base)
+    sys = build_CPU(depth_log = 18)
     cfg = backend.config(
         resource_base='.',
         verilog=True,
